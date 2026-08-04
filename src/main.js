@@ -1,8 +1,20 @@
-import { fromBlob, fromUrl, globals, Pool } from "geotiff";
+import { fromBlob, fromUrl, fromCustomClient, globals, Pool } from "geotiff";
 import { PromiseWrapper } from "./utils/PromiseWrapper.js";
 import { logOnce } from "./utils/consoleOnce.js"
 import { parsePerkinElmerChannels } from "./formats/perkinElmer.js";
 import { installRawTiffPlugin } from "./formats/tiff.js";
+import {
+  inferInterpretation,
+  isIdentityChannel,
+  readSampleRangeTags,
+  resolveSampleEncoding,
+} from "./utils/tiffEncoding.js";
+import {
+  HTTP_CLIENT,
+  makeAdapterClientCtor,
+  transportMark,
+  withTransportCause,
+} from "./utils/httpAdapterClient.js";
 
 import * as gtiff from "geotiff";
 window.GeoTIFF = gtiff;
@@ -16,6 +28,12 @@ window.GeoTIFF = gtiff;
  * @param {Object} options - Options object.
  * @param {String} options.workerUrl - URL of the worker script to use for GeoTIFF conversion. Defaults to the worker script bundled with this library.
  * @param {Object} options.workerPool - Worker pool to use for GeoTIFF conversion. Defaults to a new pool created for this instance.
+ * @param {Object} [options.httpAdapter] - Optional HTTP adapter for routing all geotiff.js range requests through a custom transport (auth, proxy, retry). Shape: `{ fetch(url, init?) => Promise<Response> }`. When omitted, geotiff.js uses the global `fetch`.
+ * @param {Function} options.httpAdapter.fetch - Invoked for every byte-range request, with the `Range` header and an `AbortSignal` already set on `init`.
+ * @param {Boolean} [options.httpAdapter.captureErrorBody=false] - Echo a failed response's body into the reported error message. Off by default: error bodies routinely carry tokens and user data, and the message reaches console logs and the `open-failed` event payload.
+ * @param {Object} [options.defaults] - Plugin-wide defaults forwarded to installRawTiffPlugin.
+ * @param {Object} [options.defaults.format] - Default {@link FormatOptions} merged into every conversion.
+ * @param {Function} [options.defaults.toneMap] - Override for the CPU renderer's sample -> display byte mapping.
  */
 export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
 
@@ -28,7 +46,33 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
   const {
     workerUrl,     // optional: string or URL
     workerPool,    // optional: { createWorker: () => Worker }
+    httpAdapter,   // optional: { fetch(url, init?) => Promise<Response> }
+    defaults,      // optional: { format, toneMap }
   } = options;
+
+  const AdapterClientCtor = makeAdapterClientCtor(httpAdapter);
+
+  /**
+   * Open a remote GeoTIFF through the configured transport.
+   *
+   * The adapter branch does two things beyond calling geotiff.js: it replaces the
+   * opaque error geotiff.js produces on failure with the transport failure that
+   * caused it, and it parks the client on the resolved GeoTIFF so a later tile read
+   * can do the same. See utils/httpAdapterClient.js for why that is necessary.
+   */
+  const openRemote = (url, geotiffOptions) => {
+    if (!AdapterClientCtor) return fromUrl(url, geotiffOptions);
+
+    const client = new AdapterClientCtor(url);
+    const mark = transportMark(client);
+    return fromCustomClient(client, geotiffOptions).then(
+      (tiff) => {
+        Object.defineProperty(tiff, HTTP_CLIENT, { value: client, enumerable: false });
+        return tiff;
+      },
+      (error) => { throw withTransportCause(client, mark, error); }
+    );
+  };
 
   const defaultCreateWorker = () => {
     // If caller passed a specific URL, use it directly
@@ -53,6 +97,7 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
   // Ensure RawTIFF converter plugin is installed.
   const RawTiffAPI = OpenSeadragon.RawTiffPlugin || installRawTiffPlugin(OpenSeadragon, {
     workerPool: effectiveWorkerPool,
+    defaults,
   });
 
   let tsCounter = 0;
@@ -86,28 +131,70 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
      * If a shared pool is not created, every page of every GeoTIFF will create its own pool,
      * which can quickly lead to browser crashes.
      *
+     * Created on first use: geotiff.js spawns its decoder workers in the Pool constructor,
+     * and merely importing this library should not do that.
+     *
      * @static sharedPool
      * @type {Pool}
      */
-    static sharedPool = new Pool();
+    static _sharedPool = null;
 
-    constructor(input, opts = { logLatency: false }) {
-      super();
+    static get sharedPool() {
+      if (!GeoTIFFTileSource._sharedPool) {
+        GeoTIFFTileSource._sharedPool = new Pool();
+      }
+      return GeoTIFFTileSource._sharedPool;
+    }
+
+    static set sharedPool(pool) {
+      GeoTIFFTileSource._sharedPool = pool;
+    }
+
+    constructor(input, opts = {}) {
+      // keep a reference to which instance we are; this will be unique for different sources.
+      const instanceId = tsCounter++;
+
+      // Options-object form: what OSD autodetection hands us (see configure()) and what
+      // callers pass when they want options and a url in one object. The plugin defaults
+      // go in FIRST so the config object can override them -- putting them in `opts`'s
+      // default value instead would let `new GeoTIFFTileSource({url, logLatency: true})`
+      // be silently overruled by a default nobody asked for.
+      const isFile = typeof File !== "undefined" && input instanceof File;
+      if (input && typeof input === "object" && !isFile &&
+          !input.GeoTIFF && typeof input.url === "string") {
+        opts = Object.assign({ logLatency: false }, input, opts);
+        input = input.url;
+      } else {
+        opts = Object.assign({ logLatency: false }, opts);
+      }
+
+      // Construct through OpenSeadragon's url branch. It installs safe defaults, leaves
+      // ready === false and raises NO 'ready' event, so the only 'ready' this source ever
+      // emits is the real one from setupComplete().
+      //
+      // The no-argument form cannot do this: with no url, TileSource takes the else branch
+      // and raises 'ready' immediately (or from a setTimeout when ready === false), and the
+      // base handler snapshots a source that knows nothing -- dimensions = Point(NaN, NaN),
+      // maxLevel = 0. TiledImage's normHeight is assigned exactly once from that, so the
+      // slide's home bounds become NaN and no tile is ever drawn.
+      super(typeof input === "string" ? input : `geotiff://${instanceId}`);
 
       let self = this;
 
       this.input = input;
       this.options = opts;
-      this.channel = input?.channel ?? null;
+      this.channel = input?.channel ?? opts?.channel ?? null;
+
+      /**
+       * Per-source {@link FormatOptions} override. Reaches the converters through the
+       * raster hints and through resolveExternalFormat's tile.tiledImage.source probe.
+       */
+      this.format = opts?.format ?? input?.format ?? null;
 
       this._ready = false;
       this._pool = GeoTIFFTileSource.sharedPool;
       this._tileSize = 256;
-
-      // keep a reference to which instance we are; this will be unique for different sources.
-      this._tsCounter = tsCounter;
-      // increment the "global" variable
-      tsCounter += 1;
+      this._tsCounter = instanceId;
 
       if (input.GeoTIFF && input.GeoTIFFImages) {
         this.promises = {
@@ -123,7 +210,7 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
         this.setupLevels();
       } else {
         this.promises = {
-          GeoTIFF: input instanceof File ? fromBlob(input, opts.GeoTIFFOptions) : fromUrl(input, opts.GeoTIFFOptions),
+          GeoTIFF: input instanceof File ? fromBlob(input, opts.GeoTIFFOptions) : openRemote(input, opts.GeoTIFFOptions),
           GeoTIFFImages: new PromiseWrapper(),
           ready: new PromiseWrapper(),
         };
@@ -145,10 +232,82 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
             this.setupLevels();
           })
           .catch((error) => {
-            console.error("Re-throwing error with GeoTIFF:", error);
-            throw error;
+            OpenSeadragon.console.error("Failed to open GeoTIFF:", error);
+            // The source stays not-ready, so anything awaiting it must be told, or it
+            // waits forever. OSD's waitUntilReady listens for exactly this event.
+            self.promises.ready.promise.catch(() => { /* nobody may be awaiting it */ });
+            self.promises.ready.reject(error);
+            self.raiseEvent("open-failed", {
+              message: error && error.message ? error.message : String(error),
+              source: self.url,
+            });
+            // Deliberately NOT re-thrown: this chain is not assigned anywhere, so a
+            // re-throw only produces an unhandled rejection. The error already reached
+            // the caller through promises.ready and the 'open-failed' event.
           });
       }
+    }
+
+    /**
+     * OpenSeadragon calls this from the url branch of TileSource to fetch an info document.
+     * This source loads the TIFF header itself in the constructor, and the url points at
+     * the image data -- downloading it as an info document would be catastrophic.
+     */
+    getImageInfo() { /* no-op by design */ }
+
+    /**
+     * Autodetection entry point. Must live on the prototype: TileSource.determineType
+     * calls `OpenSeadragon[Type].prototype.supports.call(...)`.
+     *
+     * Note `this` is the *viewer* here, not a tile source.
+     *
+     * @param {String|Object|ArrayBuffer|TypedArray} data
+     * @param {String} [url]
+     * @returns {Boolean}
+     */
+    supports(data, url) {
+      if (data && typeof data === "object" && typeof data.type === "string" &&
+          /^(geo)?tiff$/i.test(data.type)) {
+        return true;
+      }
+
+      const target = (typeof data === "string" && data) ||
+        (data && typeof data === "object" && typeof data.url === "string" && data.url) ||
+        url;
+      // `.ome.tiff` needs no branch of its own -- `tiff?` already matches its tail.
+      if (typeof target === "string" &&
+          /\.(tiff?|qptiff|btf|svs|ndpi|scn)(\?|#|$)/i.test(target)) {
+        return true;
+      }
+
+      // TIFF magic: "II" + 42/43 (little endian) or "MM" + 42/43 (big endian).
+      let bytes = null;
+      if (data instanceof ArrayBuffer) bytes = new Uint8Array(data, 0, Math.min(4, data.byteLength));
+      else if (ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset, Math.min(4, data.byteLength));
+      }
+      if (bytes && bytes.length >= 4) {
+        const version = bytes[0] === 0x49 ? bytes[2] | (bytes[3] << 8) : (bytes[2] << 8) | bytes[3];
+        const validVersion = version === 42 || version === 43;
+        if (bytes[0] === 0x49 && bytes[1] === 0x49 && validVersion) return true;
+        if (bytes[0] === 0x4d && bytes[1] === 0x4d && validVersion) return true;
+      }
+
+      return false;
+    }
+
+    /**
+     * Build constructor options from what autodetection matched. `this` is the viewer.
+     *
+     * @param {String|Object} data
+     * @param {String} [url]
+     * @returns {Object}
+     */
+    configure(data, url) {
+      if (typeof data === "string") return { url: data };
+      const configured = Object.assign({}, data);
+      if (url && !configured.url) configured.url = url;
+      return configured;
     }
 
     static async getAllTileSources (input, opts) {
@@ -156,15 +315,13 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
         input instanceof File ? input.name.split(".").pop() : input.split(".").pop();
 
       let tiff = await (
-        input instanceof File ? fromBlob(input, opts.GeoTIFFOptions) : fromUrl(input, opts.GeoTIFFOptions)
+        input instanceof File ? fromBlob(input, opts.GeoTIFFOptions) : openRemote(input, opts.GeoTIFFOptions)
       );
       let imageCount = await tiff.getImageCount();
 
       const images = await Promise.all(
         Array.from({ length: imageCount }, (_, i) => tiff.getImage(i))
       );
-
-      let tiffPromise = input instanceof File ? fromBlob(input) : fromUrl(input);
 
       let filtered = this.userDefinedImagesFilter(images, opts);
       filtered = filtered.filter(
@@ -210,7 +367,7 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
           out.push(
             new OpenSeadragon.GeoTIFFTileSource(
               {
-                GeoTIFF: tiffPromise,
+                GeoTIFF: tiff,
                 GeoTIFFImages: set,
                 GeoTIFFAllImages: set,
               },
@@ -226,7 +383,7 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
             out.push(
               new OpenSeadragon.GeoTIFFTileSource(
                 {
-                  GeoTIFF: tiffPromise,
+                  GeoTIFF: tiff,
                   GeoTIFFImages: channel.images,
                   GeoTIFFAllImages: channel.images,
                   channel: {
@@ -241,12 +398,12 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
           continue;
         }
 
-        const layout = await this.resolveLayout(tiffPromise, set, opts.hints);
-        const levelImages = await this.buildLevelImages(tiffPromise, layout, tiffPromise);
+        const layout = await this.resolveLayout(tiff, set, opts.hints);
+        const levelImages = await this.buildLevelImages(tiff, layout, tiff);
         out.push(
           new OpenSeadragon.GeoTIFFTileSource(
             {
-              GeoTIFF: tiffPromise,
+              GeoTIFF: tiff,
               GeoTIFFImages: levelImages,
               GeoTIFFAllImages: set,
             },
@@ -354,11 +511,16 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
     downloadTileAbort(context) {
       const ctrl = (context.userData && context.userData.abortController);
       if (ctrl) ctrl.abort();
-      else $.console.error("Could not abort download: controller not available.");
+      else OpenSeadragon.console.error("Could not abort download: controller not available.");
     }
 
     setupComplete() {
       this._ready = true;
+      // OSD v6 flips this from its own high-priority 'ready' handler; OSD < v6 only sets it
+      // from the getImageInfo/configure flow, which this source deliberately does not use.
+      // Left false, a viewer that opens an already-ready source waits for a 'ready' event
+      // that has already fired, and never adds the tiled image.
+      this.ready = true;
       this.promises.ready.resolve();
 
       this.raiseEvent("ready", { tileSource: this });
@@ -453,10 +615,130 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
       }
       this.levels = this.levels.sort((a, b) => a.width - b.width);
 
-      this._tileWidth = this.levels[0].tileWidth;
-      this._tileHeight = this.levels[0].tileHeight;
+      // Public names on purpose: the base 'ready' handler moves them into _tileWidth /
+      // _tileHeight and deletes these. Assigning the underscored fields directly would be
+      // undone by that handler, leaving zeros behind.
+      this.tileWidth = this.levels[0].tileWidth;
+      this.tileHeight = this.levels[0].tileHeight;
 
       this.setupComplete();
+    }
+
+    /**
+     * Declared sample encoding of the displayed plane -- the contract the GPU packs obey.
+     * Every component of a pack is (rawSample - offset) / scale, so it lands in [0,1],
+     * or [-1,1] for signed sample formats.
+     *
+     * @returns {import("./utils/tiffEncoding.js").SampleEncoding}
+     */
+    getSampleEncoding() {
+      return this.getTiffDescriptor().encoding;
+    }
+
+    /**
+     * Precision this source's GPU packs will carry, answered from the header alone.
+     *
+     * Optional renderer contract (FlexRenderer's `precision: "auto"` negotiation): the
+     * renderer sizes its first-pass colour target from what the data declares, and would
+     * otherwise discover that from the first prepared tile -- costing a program rebuild
+     * and a texture reallocation mid-load. Answering here gets the target right before
+     * the first tile decodes.
+     *
+     * Mirrors the packing decision in the worker (`packCanonicalRGBA` / `packBandsAsData`):
+     * RGBA8 only where the declared transform IS the sampler's divide by 255. A wrong guess
+     * here is harmless -- the prepared tile is authoritative and corrects it.
+     *
+     * @returns {"unorm8"|"float16"|undefined} undefined while the header is unread
+     */
+    getTileDataPrecision() {
+      if (!this._ready) return undefined;
+
+      const gpu = (this.format && this.format.gpu) || {};
+      if (gpu.forceRGBA16F || gpu.preferRGBA8 === false) return "float16";
+
+      let descriptor;
+      try {
+        descriptor = this.getTiffDescriptor();
+      } catch (e) {
+        return undefined;
+      }
+
+      // The image path renders to display bytes before packing, so it is 8-bit whatever
+      // the file held.
+      if (descriptor.interpretationResolved === "image") return "unorm8";
+
+      const channels = descriptor.channels || [];
+      const encodings = (descriptor.encoding && descriptor.encoding.channels) || [];
+      const allIdentity = channels.every((c) => {
+        if (c == null || c < 0) return true; // padding lane, no constraint
+        const enc = encodings[c];
+        return !!enc && isIdentityChannel(enc);
+      });
+
+      return allIdentity ? "unorm8" : "float16";
+    }
+
+    /**
+     * Everything a consumer needs to interpret this source's tiles, resolved from the
+     * full-resolution plane's file directory. Available once the source is ready.
+     *
+     * @returns {Object}
+     */
+    getTiffDescriptor() {
+      if (this._descriptor) return this._descriptor;
+      if (!this._ready) {
+        throw new Error(
+          "[GeoTIFFTileSource] getTiffDescriptor() is unavailable until the header is parsed; " +
+          "await tileSource.promises.ready first."
+        );
+      }
+
+      const image = this.levels[this.maxLevel].image;
+      const fd = image.fileDirectory || {};
+
+      const bitsPerSample = Array.from(fd.BitsPerSample || [8]);
+      const sampleFormat = fd.SampleFormat ? Array.from(fd.SampleFormat) : null;
+      const samplesPerPixel = Math.max(fd.SamplesPerPixel || 0, bitsPerSample.length);
+      const { sMinSampleValue, sMaxSampleValue } = readSampleRangeTags(fd);
+
+      const encoding = resolveSampleEncoding({
+        bitsPerSample,
+        sampleFormat,
+        sMinSampleValue,
+        sMaxSampleValue,
+        samplesPerPixel,
+      });
+
+      // Identity split unless the source carries an explicit channel order.
+      const channels = (this.format && Array.isArray(this.format.channels) && this.format.channels.length)
+        ? this.format.channels.slice()
+        : [...Array(samplesPerPixel).keys()];
+
+      const requested = this.format && this.format.interpretation;
+      const interpretationResolved = (requested && requested !== "auto")
+        ? requested
+        : inferInterpretation({
+            photometricInterpretation: fd.PhotometricInterpretation,
+            samplesPerPixel,
+            hasColorMap: !!fd.ColorMap,
+            encoding,
+          }, channels);
+
+      this._descriptor = {
+        width: this.width,
+        height: this.height,
+        samplesPerPixel,
+        bitsPerSample,
+        sampleFormat,
+        photometricInterpretation: fd.PhotometricInterpretation,
+        hasColorMap: !!fd.ColorMap,
+        channelNames: this.channel?.name ? [this.channel.name] : [],
+        channelColors: this.channel?.color ? [this.channel.color] : [],
+        channels,
+        interpretationResolved,
+        encoding,
+      };
+      return this._descriptor;
     }
 
     static getGeoTiffFileDirectory(geoTiffFile) {
@@ -680,6 +962,12 @@ high-resolution lowest level will be shown. Note that loading such data can cras
         }
       }
 
+      // Snapshot the transport's failure count so a failure raised by THIS read can be
+      // told from one that was already on the record. Undefined without an httpAdapter,
+      // in which case the handler below is a no-op.
+      const httpClient = this.GeoTIFF && this.GeoTIFF[HTTP_CLIENT];
+      const mark = transportMark(httpClient);
+
       // Key point: do NOT do raster -> RGBA conversion here.
       // Read planar rasters (interleave:false) and wrap as a tiffRaster type.
       return image.readRasters({
@@ -689,6 +977,10 @@ high-resolution lowest level will be shown. Note that loading such data can cras
         width: tileWidth,
         height: tileHeight,
         signal: abortSignal,
+      }).catch((error) => {
+        // Rethrown with its cause restored, so downloadTileStart's context.fail() and
+        // OSD's 'tile-load-failed' name the real problem instead of "Request failed".
+        throw withTransportCause(httpClient, mark, error);
       }).then((rasters) => {
         const bands = Array.isArray(rasters) ? rasters : [rasters];
 
@@ -706,6 +998,10 @@ high-resolution lowest level will be shown. Note that loading such data can cras
           hints: {
             ...(this.channel ? { channel: this.channel } : {}),
             ...(tintRGB ? { tintRGB } : {}),
+            // Per-source format override. Deliberately `format`, not `formatResolved`:
+            // the tile source does not own the plugin defaults, so the converter must
+            // still merge this on top of them.
+            ...(this.format ? { format: this.format } : {}),
           },
         });
 
@@ -719,6 +1015,21 @@ high-resolution lowest level will be shown. Note that loading such data can cras
       });
     }
   }
+
+  /**
+   * Open a GeoTIFF through the same transport the tile sources use, including the
+   * httpAdapter passed to enableGeoTIFFTileSource. Lets a client read a header (auth,
+   * CSRF, proxy routing intact) without opening a slide and without reaching for
+   * GeoTIFF.fromUrl, which would bypass the adapter.
+   *
+   * @param {File|Blob|String} input
+   * @param {Object} [geotiffOptions] options forwarded to geotiff.js
+   * @returns {Promise<GeoTIFF>}
+   */
+  GeoTIFFTileSource.openGeoTIFF = (input, geotiffOptions) =>
+    (typeof Blob !== "undefined" && input instanceof Blob) // File extends Blob
+      ? fromBlob(input, geotiffOptions)
+      : openRemote(input, geotiffOptions);
 
   // Attach the class to the OpenSeadragon namespace
   OpenSeadragon.GeoTIFFTileSource = GeoTIFFTileSource;

@@ -1,5 +1,6 @@
 import path from "path";
 import { defineConfig } from "vite";
+import { configDefaults } from "vitest/config";
 import license from "rollup-plugin-license";
 import { playwright } from "@vitest/browser-playwright";
 
@@ -72,13 +73,19 @@ export default defineConfig(({ mode }) => {
           test: {
             name: "browser",
             environment: "jsdom",
-            setupFiles: ["test/polyfills/worker.js"],
+            // No worker polyfill here: Chromium has a real Worker, and the polyfill's
+            // node:worker_threads import fails to load in the browser.
             browser: {
               enabled: true,
               provider: playwright(),
               instances: [{ browser: "chromium" }],
             },
-            include: ["test/conversion.browser.test.js", "test/import.test.js"],
+            // Everything except the jsdom-only layout suite, so a new test file is not
+            // silently skipped by an out-of-date list. Spread the defaults back in:
+            // assigning `exclude` REPLACES them, which would put node_modules and the
+            // committed dist/ back in scope.
+            include: ["test/**/*.test.js"],
+            exclude: [...configDefaults.exclude, "test/pyramid-layout.test.js"],
           },
         },
       ],
