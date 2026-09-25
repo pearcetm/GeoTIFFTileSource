@@ -118,6 +118,8 @@ function normalizeWorkerSpecifier(spec) {
 }
 
 globalThis.Worker = class Worker {
+  #eventListeners
+
   constructor(url, options = {}) {
     const { filename, forceModule } = normalizeWorkerSpecifier(url);
 
@@ -129,19 +131,35 @@ globalThis.Worker = class Worker {
 
     this.onmessage = null;
     this.onerror = null;
+    this.#eventListeners = new Map();
+    this.#eventListeners.set('message', []);
+    this.#eventListeners.set('error', []);
 
     this._worker.on("message", (data) => {
       if (this.onmessage) this.onmessage({ data });
+      for (const listener of this.#eventListeners.get('message')) {
+        listener({ data });
+      }
     });
 
     this._worker.on("error", (err) => {
       if (this.onerror) this.onerror(err);
+      for (const listener of this.#eventListeners.get('error')) {
+        listener(err);
+      }
     });
   }
 
   postMessage(message, transfer) {
     if (transfer && Array.isArray(transfer)) this._worker.postMessage(message, transfer);
     else this._worker.postMessage(message);
+  }
+
+  addEventListener(type, listener) {
+    if (!this.#eventListeners.has(type)) {
+      throw new Error(`Unsupported event type: ${type}`);
+    }
+    this.#eventListeners.get(type).push(listener);
   }
 
   terminate() {

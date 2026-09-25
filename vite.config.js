@@ -72,7 +72,6 @@ export default defineConfig(({ mode }) => {
           test: {
             name: "browser",
             environment: "jsdom",
-            setupFiles: ["test/polyfills/worker.js"],
             browser: {
               enabled: true,
               provider: playwright(),
