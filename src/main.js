@@ -16,6 +16,7 @@ window.GeoTIFF = gtiff;
  * @param {Object} options - Options object.
  * @param {String} options.workerUrl - URL of the worker script to use for GeoTIFF conversion. Defaults to the worker script bundled with this library.
  * @param {Object} options.workerPool - Worker pool to use for GeoTIFF conversion. Defaults to a new pool created for this instance.
+ * @param {Pool} options.geotiffPool - geotiff.js Pool that decodes tiles. Pass one whose workers register extra decoders (e.g. JPEG 2000). Defaults to geotiff.js's own Pool.
  */
 export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
 
@@ -28,6 +29,7 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
   const {
     workerUrl,     // optional: string or URL
     workerPool,    // optional: { createWorker: () => Worker }
+    geotiffPool,   // optional: geotiff.js Pool used to decode tiles
   } = options;
 
   const defaultCreateWorker = () => {
@@ -86,10 +88,13 @@ export const enableGeoTIFFTileSource = (OpenSeadragon, options={}) => {
      * If a shared pool is not created, every page of every GeoTIFF will create its own pool,
      * which can quickly lead to browser crashes.
      *
+     * Tiles are decoded inside this pool's workers, so a decoder that geotiff.js does not ship
+     * has to be registered there: pass such a pool as `options.geotiffPool`.
+     *
      * @static sharedPool
      * @type {Pool}
      */
-    static sharedPool = new Pool();
+    static sharedPool = geotiffPool || new Pool();
 
     constructor(input, opts = { logLatency: false }) {
       super();
