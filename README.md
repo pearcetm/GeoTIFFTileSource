@@ -137,6 +137,44 @@ const viewer = new OpenSeadragon.Viewer({
 viewer.open(tiffTileSources);
 ```
 
+#### Compressions geotiff.js does not support (JPEG 2000)
+
+Tiles are decoded in the workers of a geotiff.js `Pool`, which only knows the compressions geotiff.js ships with. Files with JPEG 2000 tiles, such as Aperio SVS slides (compression 33005) or 10x Xenium morphology images (34712), never finish loading their tiles, and the console shows `Unknown compression method identifier`.
+
+To read them, register a decoder inside the pool's workers and pass that pool as `geotiffPool`. The worker below follows the custom worker example in geotiff.js's `Pool` docs and uses [geotiff-jpeg2000](https://github.com/vinayakgarg20/geotiff-jpeg2000):
+
+```javascript
+// jpeg2000-worker.js
+import { addDecoder, getDecoder } from "geotiff";
+import { registerJpeg2000 } from "geotiff-jpeg2000";
+// Vite syntax; other bundlers need their own way to get the .wasm file's URL
+import wasmUrl from "@cornerstonejs/codec-openjpeg/decodewasm?url";
+
+registerJpeg2000(addDecoder, { wasmUrl, compressions: [33005, 34712] });
+
+self.addEventListener("message", async (e) => {
+  const { id, fileDirectory, buffer } = e.data;
+  const decoder = await getDecoder(fileDirectory);
+  const decoded = await decoder.decode(fileDirectory, buffer);
+  self.postMessage({ decoded, id }, [decoded]);
+});
+```
+
+```javascript
+import OpenSeadragon from "openseadragon";
+import { Pool } from "geotiff";
+import { enableGeoTIFFTileSource } from "geotiff-tilesource";
+
+enableGeoTIFFTileSource(OpenSeadragon, {
+  geotiffPool: new Pool(
+    undefined,
+    () => new Worker(new URL("./jpeg2000-worker.js", import.meta.url), { type: "module" })
+  ),
+});
+```
+
+This covers tiles read through `GeoTIFFTileSource`. `rawTiff` data is decoded by the plugin's own worker and still needs a supported compression.
+
 ### Using the data types directly
 If you have a tiff-like data and you need to render them directly, you can use predefined types introduced
 by this plugin.

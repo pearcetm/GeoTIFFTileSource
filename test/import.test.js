@@ -13,4 +13,10 @@ describe("GeoTIFFTileSource plugin", () => {
   it("should attach GeoTIFFTileSource to the OpenSeadragon namespace", () => {
     expect(OpenSeadragon.GeoTIFFTileSource).toBeDefined();
   });
+
+  it("should use the geotiff Pool passed as geotiffPool", () => {
+    const geotiffPool = { decode: async () => new ArrayBuffer(0) };
+    enableGeoTIFFTileSource(OpenSeadragon, { geotiffPool });
+    expect(OpenSeadragon.GeoTIFFTileSource.sharedPool).toBe(geotiffPool);
+  });
 });
